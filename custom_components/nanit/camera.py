@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any
 
 from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera.prefs import get_dynamic_camera_stream_settings
 from homeassistant.components.ffmpeg import async_get_image as ffmpeg_get_image
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
 from homeassistant.config_entries import ConfigEntry
@@ -485,6 +486,18 @@ class NanitCameraEntity(NanitEntity, Camera):
         stream_age = time.monotonic() - self._stream_source_started_at
         if stream_age >= _STREAM_SOURCE_MAX_AGE:
             self._refresh_or_expire_stream_source(f"stream source age {stream_age:.0f}s")
+
+
+    async def _async_get_supported_webrtc_provider(self, fn: Any) -> Any:
+        """LOCAL PATCH (Brad, 2026-10-26; re-applied on 1.14.1; rebased onto main): never hand Nanit streams to go2rtc.
+
+        go2rtc 1.9.14 (bundled with HA) panics on the empty RTMP message Nanit's
+        cloud sends at stream start (AlexxIT/go2rtc#2061, fix in PR #2241/#2537,
+        unmerged). Every WebRTC/preload attempt crashed go2rtc for all cameras.
+        Without a provider the frontend uses HA's own (preloaded) HLS stream.
+        Remove once HA ships a go2rtc with the fix.
+        """
+        return None
 
     @callback
     def close_webrtc_session(self, session_id: str) -> None:
@@ -1605,8 +1618,37 @@ class NanitCameraEntity(NanitEntity, Camera):
         if fresh is not None:
             return fresh
 
+        # LOCAL PATCH (Brad, 2026-10-26; re-applied on 1.14.1; rebased onto main): Nanit's
+        # cloud snapshot endpoint answers 404 for these cameras, so fall back to
+        # a keyframe from HA's stream. Uses the running stream; only creates one
+        # when the camera's "Preload camera stream" pref is on.
+        fresh = await self._async_stream_still()
+        if fresh is not None:
+            return fresh
+
         self._maybe_start_stream_still()
         return self._cached_snapshot
+
+
+    async def _async_stream_still(self) -> bytes | None:
+        """LOCAL PATCH: still image from HA's stream keyframe converter."""
+        try:
+            stream = self.stream
+            if stream is None:
+                prefs = await get_dynamic_camera_stream_settings(self.hass, self.entity_id)
+                if not prefs.preload_stream:
+                    return None
+                stream = await self.async_create_stream()
+            if stream is None:
+                return None
+            image = await stream.async_get_image()
+        except Exception:  # noqa: BLE001
+            _LOGGER.debug("Stream still failed for %s", self._camera.uid, exc_info=True)
+            return None
+        if image:
+            self._cached_snapshot = image
+            self._cached_snapshot_at = time.monotonic()
+        return image or None
 
     async def _async_refresh_snapshot(self) -> None:
         """Background task: update the snapshot cache without blocking callers."""
